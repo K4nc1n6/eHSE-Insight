@@ -4,14 +4,20 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
+import android.print.PrintAttributes
+import android.print.PrintManager
 import android.provider.MediaStore
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -49,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var cameraPhotoUri: Uri? = null
     private var lastBackPressMs: Long = 0L
+    private var printWebView: WebView? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -80,7 +87,6 @@ class MainActivity : AppCompatActivity() {
     private val cameraPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        // Tetap lanjut buka pemilih file (kamera muncul jika diizinkan, galeri selalu tersedia)
         launchFileChooser(pendingAllowMultiple)
     }
 
@@ -116,6 +122,104 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    inner class PrintBridge {
+        @JavascriptInterface
+        fun printCurrentPage(jobName: String?) {
+            runOnUiThread {
+                val title = if (jobName.isNullOrBlank()) "e-HSE INSIGHT" else jobName.trim()
+                createPrintJob(webView, title)
+            }
+        }
+
+        @JavascriptInterface
+        fun printHtml(html: String?, jobName: String?) {
+            if (html.isNullOrBlank()) {
+                runOnUiThread { createPrintJob(webView, "e-HSE INSIGHT") }
+                return
+            }
+            runOnUiThread {
+                val title = if (jobName.isNullOrBlank()) "e-HSE INSIGHT" else jobName.trim()
+                printHtmlDocument(html, title)
+            }
+        }
+    }
+
+    private fun createPrintJob(targetWebView: WebView, jobName: String) {
+        try {
+            val printManager = getSystemService(Context.PRINT_SERVICE) as PrintManager
+            val adapter = targetWebView.createPrintDocumentAdapter(jobName)
+            val attrs = PrintAttributes.Builder()
+                .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
+                .build()
+            printManager.print(jobName, adapter, attrs)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal membuka cetak PDF: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun printHtmlDocument(html: String, jobName: String) {
+        val pv = WebView(this)
+        pv.settings.javaScriptEnabled = true
+        pv.settings.domStorageEnabled = true
+        pv.settings.loadWithOverviewMode = true
+        pv.settings.useWideViewPort = true
+        pv.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                // Beri jeda singkat agar CSS/gambar base64 selesai dirender sebelum dialog PDF terbuka
+                Handler(Looper.getMainLooper()).postDelayed({
+                    createPrintJob(pv, jobName)
+                }, 450)
+            }
+        }
+        printWebView = pv
+        pv.loadDataWithBaseURL("https://script.google.com", html, "text/html", "UTF-8", null)
+    }
+
+    private fun injectPrintPolyfill(view: WebView?) {
+        val js = """
+            (function() {
+              if (window.__EHSE_PRINT_PATCHED) return;
+              window.__EHSE_PRINT_PATCHED = true;
+              window.print = function() {
+                if (window.AndroidPrint) {
+                  window.AndroidPrint.printCurrentPage(document.title || 'e-HSE INSIGHT');
+                }
+              };
+              var origOpen = window.open;
+              window.open = function(url, target, features) {
+                var u = String(url || '').trim();
+                if (!u || u === 'about:blank') {
+                  var buf = '';
+                  var fakeWin = {
+                    closed: false,
+                    document: {
+                      open: function() { buf = ''; },
+                      write: function(str) { buf += String(str || ''); },
+                      writeln: function(str) { buf += String(str || '') + '\n'; },
+                      close: function() {}
+                    },
+                    focus: function() {},
+                    close: function() { this.closed = true; },
+                    print: function() {
+                      if (window.AndroidPrint && buf.trim()) {
+                        var m = buf.match(/<title[^>]*>([^<]*)<\/title>/i);
+                        var title = (m && m[1]) ? m[1].trim() : (document.title || 'Dokumen e-HSE');
+                        window.AndroidPrint.printHtml(buf, title);
+                      } else if (window.AndroidPrint) {
+                        window.AndroidPrint.printCurrentPage(document.title || 'e-HSE INSIGHT');
+                      }
+                    }
+                  };
+                  return fakeWin;
+                }
+                return origOpen ? origOpen.apply(window, arguments) : null;
+              };
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         val settings = webView.settings
@@ -130,11 +234,13 @@ class MainActivity : AppCompatActivity() {
         settings.useWideViewPort = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
 
-        // Bersihkan penanda '; wv' agar tampilan Google Apps Script berjalan mulus seperti Chrome
         settings.userAgentString = settings.userAgentString.replace("; wv", "")
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+        // Jembatan cetak PDF / PrintManager asli Android
+        webView.addJavascriptInterface(PrintBridge(), "AndroidPrint")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -145,7 +251,6 @@ class MainActivity : AppCompatActivity() {
                 val host = uri.host?.lowercase(Locale.ROOT) ?: ""
                 val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
 
-                // Tetap di dalam WebView untuk halaman Apps Script & Google sandbox
                 val stayInApp = (scheme == "http" || scheme == "https") && (
                     host.endsWith("script.google.com") ||
                     host.endsWith("googleusercontent.com") ||
@@ -153,7 +258,6 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (stayInApp) return false
 
-                // Link eksternal (Drive, GSheet, WhatsApp, telp, PDF, dll) dibuka ke aplikasi/browser luar
                 openExternal(uri)
                 return true
             }
@@ -161,6 +265,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 progressBar.visibility = View.GONE
+                injectPrintPolyfill(view)
             }
 
             override fun onReceivedError(
@@ -185,7 +290,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Mendukung upload 1 foto, multi-foto (Dokumentasi Harian), dan kamera langsung
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -208,31 +312,39 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
-            // Menangani window.open() (Cetak PDF, link Drive/GSheet) agar terbuka di Chrome
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
                 isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                val tempWebView = WebView(this@MainActivity)
-                tempWebView.webViewClient = object : WebViewClient() {
+                val popup = WebView(this@MainActivity)
+                popup.settings.javaScriptEnabled = true
+                popup.settings.domStorageEnabled = true
+                popup.addJavascriptInterface(PrintBridge(), "AndroidPrint")
+                popup.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         v: WebView?,
                         req: WebResourceRequest?
                     ): Boolean {
-                        req?.url?.let { openExternal(it) }
+                        val u = req?.url ?: return false
+                        val s = u.toString()
+                        if (s == "about:blank") return false
+                        openExternal(u)
                         return true
+                    }
+
+                    override fun onPageFinished(v: WebView?, url: String?) {
+                        injectPrintPolyfill(v)
                     }
                 }
                 val transport = resultMsg?.obj as? WebView.WebViewTransport
-                transport?.webView = tempWebView
+                transport?.webView = popup
                 resultMsg?.sendToTarget()
                 return true
             }
         }
 
-        // Menangani download file agar diteruskan ke browser
         webView.setDownloadListener { url, _, _, _, _ ->
             if (!url.isNullOrBlank()) {
                 openExternal(Uri.parse(url))
@@ -243,7 +355,6 @@ class MainActivity : AppCompatActivity() {
     private fun launchFileChooser(allowMultiple: Boolean) {
         val intentList = mutableListOf<Intent>()
 
-        // Opsi Kamera (jika izin kamera sudah diberikan)
         val hasCamPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.CAMERA
@@ -267,7 +378,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Opsi Galeri / File Manager (mendukung multi-pilih foto)
         val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "image/*"
@@ -341,6 +451,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        printWebView?.destroy()
         webView.destroy()
         super.onDestroy()
     }
